@@ -48,6 +48,33 @@ const verifyToken = async (req, res, next) => {
 };
 
 
+// Middleware to verify Admin
+const verifyAdmin = async (req, res, next) => {
+    const email = req.decoded_email;
+    const query = { email: email };
+    const user = await usersCollection.findOne(query);
+    const isAdmin = user?.role === 'admin';
+    if (!isAdmin) {
+        return res.status(403).send({ message: 'forbidden access' });
+    }
+    next();
+};
+
+
+// Middleware to verify Staff
+const verifyStaff = async (req, res, next) => {
+    const email = req.decoded_email;
+    const query = { email: email };
+    const user = await usersCollection.findOne(query);
+    const isStaff = user?.role === 'staff';
+
+    if (!isStaff) {
+        return res.status(403).send({ message: 'forbidden access' });
+    }
+
+    next();
+};
+
 // Main function
 async function run() {
     await client.connect();
@@ -81,7 +108,7 @@ async function run() {
         res.send(users);
     });
 
-    app.patch('/users/block/:id', async (req, res) => {
+    app.patch('/users/block/:id', verifyToken, verifyAdmin, async (req, res) => {
         const result = await usersCollection.updateOne(
             { _id: new ObjectId(req.params.id) },
             { $set: { isBlocked: req.body.isBlocked } }
@@ -263,13 +290,13 @@ async function run() {
     // --------------------------------------
     // Get issues assigned to logged-in staff
     // Get issues assigned to logged-in staff by email
-    app.get("/staff/issues/:email", async (req, res) => {
-        const email = req.params.email;
+    app.get("/staff/issues", verifyToken, verifyStaff, async (req, res) => {
+        const email = req.decoded_email; // get from token
 
         try {
             const issues = await issuesCollection
-                .find({ "assignedStaff.email": email }) // match by email
-                .sort({ boosted: -1, createdAt: -1 }) // boosted first
+                .find({ "assignedStaff.email": email })
+                .sort({ boosted: -1, createdAt: -1 })
                 .toArray();
 
             res.send(issues);
@@ -279,9 +306,9 @@ async function run() {
     });
 
 
-    app.patch("/staff/issues/status/:id", async (req, res) => {
-        const { staffEmail } = req.body;
+    app.patch("/staff/issues/status/:id", verifyToken, verifyStaff, async (req, res) => {
         const issueId = req.params.id;
+        const staffEmail = req.decoded_email;
 
         const flow = {
             assigned: "in-progress",
@@ -291,11 +318,19 @@ async function run() {
         };
 
         try {
-            const issue = await issuesCollection.findOne({ _id: new ObjectId(issueId) });
-            if (!issue) return res.status(404).send({ message: "Issue not found" });
+            const issue = await issuesCollection.findOne({
+                _id: new ObjectId(issueId),
+                "assignedStaff.email": staffEmail // security check
+            });
+
+            if (!issue) {
+                return res.status(404).send({ message: "Issue not found or not assigned to you" });
+            }
 
             const nextStatus = flow[issue.status];
-            if (!nextStatus) return res.status(400).send({ message: "Cannot change status" });
+            if (!nextStatus) {
+                return res.status(400).send({ message: "Cannot change status" });
+            }
 
             await issuesCollection.updateOne(
                 { _id: new ObjectId(issueId) },
@@ -313,10 +348,12 @@ async function run() {
             );
 
             res.send({ success: true, newStatus: nextStatus });
+
         } catch (err) {
             res.status(500).send({ message: err.message });
         }
     });
+
 
     // -----------------------
     app.post('/issue/assign/:id', async (req, res) => {
@@ -516,8 +553,8 @@ async function run() {
                 line_items: [
                     {
                         price_data: {
-                            currency: 'bdt',             // Bangladeshi Taka
-                            unit_amount: 10000,          // 100 BDT (Stripe expects smallest currency unit)
+                            currency: 'bdt',
+                            unit_amount: 10000,
                             product_data: {
                                 name: 'Boost Issue Priority',
                                 description: `Boost priority for issue ID: ${issueId}`
@@ -579,8 +616,6 @@ async function run() {
     });
 
 
-    // ---------------- Issue Assignment & Reject ----------------
-    //Assign issue to staff
 
 
 
