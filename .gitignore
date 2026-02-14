@@ -1,3 +1,4 @@
 node_modules
 city-care-firebase-adminsdk.json
 .env
+.vercel

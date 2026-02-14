@@ -1,89 +1,104 @@
-// ----------------------------
-// citycare-server/index.js
-// ----------------------------
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const app = express();
-require('dotenv').config();
+const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
+const admin = require("firebase-admin");
 
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const port = process.env.PORT || 3000;
+
+/* =========================
+   Stripe Setup
+========================= */
 const stripeKey = process.env.STRIPE_PAYMENT;
 if (!stripeKey) throw new Error("STRIPE_PAYMENT key is missing in .env");
 const stripe = require('stripe')(stripeKey);
 
-const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
-const admin = require("firebase-admin");
+/* =========================
+   Firebase Setup
+========================= */
+if (!process.env.FB_SERVICE) {
+    throw new Error("FB_SERVICE missing in .env");
+}
 
-const serviceAccount = require(process.env.FIREBASE_SERVICE_ACCOUNT);
+const decoded = Buffer.from(process.env.FB_SERVICE, 'base64').toString('utf8');
+const serviceAccount = JSON.parse(decoded);
+
 admin.initializeApp({
     credential: admin.credential.cert(serviceAccount)
 });
 
-// Middleware
-app.use(express.json());
-app.use(cors());
+/* =========================
+   MongoDB Setup
+========================= */
+const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.xqjpkxx.mongodb.net/?retryWrites=true&w=majority`;
 
-// MongoDB connection
-const uri = `mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASS}@cluster0.xqjpkxx.mongodb.net/?appName=Cluster0`;
 const client = new MongoClient(uri, {
-    serverApi: { version: ServerApiVersion.v1, strict: true, deprecationErrors: true }
+    serverApi: {
+        version: ServerApiVersion.v1,
+        strict: true,
+        deprecationErrors: true,
+    }
 });
 
-// Firebase token verification
+// Global collections (important for middleware)
+let usersCollection;
+let issuesCollection;
+
+/* =========================
+   Auth Middlewares
+========================= */
 const verifyToken = async (req, res, next) => {
     const authHeader = req.headers.authorization;
-
-    if (!authHeader) {
-        return res.status(401).send({ message: "unauthorized" });
-    }
+    if (!authHeader) return res.status(401).send({ message: "unauthorized" });
 
     try {
         const token = authHeader.split(" ")[1];
         const decoded = await admin.auth().verifyIdToken(token);
         req.decoded_email = decoded.email;
         next();
-    } catch (error) {
-        console.error("verifyToken error:", error);
+    } catch (err) {
         return res.status(401).send({ message: "unauthorized" });
     }
 };
 
-
-// Middleware to verify Admin
 const verifyAdmin = async (req, res, next) => {
-    const email = req.decoded_email;
-    const query = { email: email };
-    const user = await usersCollection.findOne(query);
-    const isAdmin = user?.role === 'admin';
-    if (!isAdmin) {
-        return res.status(403).send({ message: 'forbidden access' });
+    const user = await usersCollection.findOne({ email: req.decoded_email });
+    if (user?.role !== 'admin') {
+        return res.status(403).send({ message: "forbidden access" });
     }
     next();
 };
 
-
-// Middleware to verify Staff
 const verifyStaff = async (req, res, next) => {
-    const email = req.decoded_email;
-    const query = { email: email };
-    const user = await usersCollection.findOne(query);
-    const isStaff = user?.role === 'staff';
-
-    if (!isStaff) {
-        return res.status(403).send({ message: 'forbidden access' });
+    const user = await usersCollection.findOne({ email: req.decoded_email });
+    if (user?.role !== 'staff') {
+        return res.status(403).send({ message: "forbidden access" });
     }
-
     next();
 };
 
-// Main function
+/* =========================
+   Main Function
+========================= */
 async function run() {
-    await client.connect();
-    const db = client.db('city_care_db');
-    const issuesCollection = db.collection('issues');
-    const usersCollection = db.collection('users');
+    try {
+        // await client.connect();
+        console.log("MongoDB Connected");
 
-    // ---------------- Users ----------------
-    app.post('/users', async (req, res) => {
+        const db = client.db("city_care_db");
+        usersCollection = db.collection("users");
+        issuesCollection = db.collection("issues");
+
+        /* =========================
+           USERS
+        ========================= */
+
+        // Create user
+        app.post('/users', async (req, res) => {
         const user = req.body;
         if (!user?.email) return res.status(400).send({ message: 'Email is required' });
 
@@ -179,14 +194,33 @@ async function run() {
         const issues = await issuesCollection.find().toArray();
         res.send(issues);
     });
-    app.get('/public/issues', async (req, res) => {
-        const issues = await issuesCollection
-            .find()
-            .sort({ upvotes: -1, createdAt: -1 })
-            .toArray();
+    app.get("/public/issues", async (req, res) => {
+        try {
+            const page = parseInt(req.query.page) || 1;
+            const limit = parseInt(req.query.limit) || 6;
 
-        res.send(issues);
+            const skip = (page - 1) * limit;
+
+            const total = await issuesCollection.countDocuments();
+
+            const issues = await issuesCollection
+                .find()
+                .sort({ upvotes: -1, createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .toArray();
+
+            res.send({
+                total,
+                totalPages: Math.ceil(total / limit),
+                currentPage: page,
+                issues,
+            });
+        } catch (error) {
+            res.status(500).send({ message: "Failed to fetch issues" });
+        }
     });
+
 
 
     app.patch('/issues/upvote/:id', async (req, res) => {
@@ -619,12 +653,26 @@ async function run() {
 
 
 
-    console.log("MongoDB connected!");
+   // console.log("MongoDB connected!");
 }
 
-run().catch(console.dir);
+finally{
+    
+}
 
-app.get('/', (req, res) => res.send('city care is running!'));
+}
+    
 
-const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`Server running on port ${port}`));
+
+/* =========================
+   Start Server
+========================= */
+run().then(() => {
+    app.get('/', (req, res) => {
+        res.send("City Care Server Running");
+    });
+
+    app.listen(port, () => {
+        console.log(`Server running on port ${port}`);
+    });
+});
